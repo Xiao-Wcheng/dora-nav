@@ -9,6 +9,35 @@ fn config(overrides: Value) -> Config {
     Config::from_json(&serde_json::to_vec(&overrides).unwrap()).unwrap()
 }
 
+fn partial_pcd(path: &std::path::Path) -> (String, Vec<[f32; 4]>) {
+    let bytes = fs::read(path).unwrap();
+    let marker = b"DATA binary\n";
+    let split = bytes
+        .windows(marker.len())
+        .position(|v| v == marker)
+        .expect("partial checkpoint must be PCD binary")
+        + marker.len();
+    let header = std::str::from_utf8(&bytes[..split]).unwrap().to_owned();
+    let count: usize = header
+        .lines()
+        .find_map(|v| v.strip_prefix("POINTS "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(header.contains("incomplete partial"));
+    assert_eq!(bytes.len() - split, count * 16);
+    let points: Vec<[f32; 4]> = bytes[split..]
+        .chunks_exact(16)
+        .map(|record| {
+            std::array::from_fn(|i| {
+                f32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap())
+            })
+        })
+        .collect();
+    assert!(points.iter().flatten().all(|v| v.is_finite()));
+    (header, points)
+}
+
 fn xyzitrr(stamp: f64, points: &[StdPointMsg]) -> Vec<u8> {
     let mut bytes = b"FLIO\x01\x00\x01\x03\x28\x00\x18\x00\x07\x00\x00\x00".to_vec();
     bytes.extend(stamp.to_le_bytes());
@@ -108,6 +137,7 @@ fn config_rejects_ambiguous_or_unusable_values() {
         r#"{"point_format":"XYZI"}"#,
         r#"{"n_scans":1,"n_scans":16}"#,
         r#"{"n_scans":0}"#,
+        r#"{"n_scans":257}"#,
         r#"{"scan_rate":0}"#,
         r#"{"point_filter_num":0}"#,
         r#"{"lidar_imu":[0,0,0,1,0,0,0,1,0,0,0,-1]}"#,
@@ -150,7 +180,7 @@ fn mapping_environment_is_transactional() {
 
 #[test]
 fn xyzitrr_rejects_malformed_length_header_ring_and_offset() {
-    let mut engine = Engine::new(config(json!({"point_format":"XYZITRR"}))).unwrap();
+    let mut engine = Engine::new(config(json!({"point_format":"XYZITRR", "n_scans":16}))).unwrap();
     let valid = xyzitrr(10.0, &points());
     assert!(engine.input_cloud(&valid[..valid.len() - 1]).is_err());
     for (i, bytes) in [
@@ -174,7 +204,7 @@ fn xyzitrr_rejects_malformed_length_header_ring_and_offset() {
 
 #[test]
 fn mid360_rejects_malformed_padding_line_and_offset() {
-    let mut engine = Engine::new(config(json!({}))).unwrap();
+    let mut engine = Engine::new(config(json!({"n_scans":16}))).unwrap();
     let valid = mid360(10.0, &points());
     for (i, bytes) in [
         (4, vec![1]),
@@ -230,7 +260,8 @@ fn queues_are_bounded_and_rollback_or_gap_requires_new_initialization() {
     .unwrap();
     assert!(engine.input_imu(&message(1.0)).unwrap().is_empty());
     assert!(engine.input_imu(&message(1.01)).unwrap().is_empty());
-    assert!(engine.input_imu(&message(1.02)).is_err());
+    assert!(engine.input_imu(&message(1.02)).unwrap().is_empty());
+    assert!(engine.input_imu(&message(0.1)).is_err());
     assert!(engine.input_imu(&message(0.1)).unwrap().is_empty());
     assert!(engine.input_imu(&message(0.09)).is_err());
     assert!(engine.input_imu(&message(0.1)).unwrap().is_empty());
@@ -240,7 +271,8 @@ fn queues_are_bounded_and_rollback_or_gap_requires_new_initialization() {
     let message = |t| mid360(t, &fixture);
     assert!(engine.input_cloud(&message(1.0)).unwrap().is_empty());
     assert!(engine.input_cloud(&message(1.1)).unwrap().is_empty());
-    assert!(engine.input_cloud(&message(1.2)).is_err());
+    assert!(engine.input_cloud(&message(1.2)).unwrap().is_empty());
+    assert!(engine.input_cloud(&message(0.2)).is_err());
     assert!(engine.input_cloud(&message(0.2)).unwrap().is_empty());
     assert!(engine.input_cloud(&message(0.1)).is_err());
     assert!(engine.input_cloud(&message(0.2)).unwrap().is_empty());
@@ -326,7 +358,7 @@ fn supplied_sim_source_exercises_the_real_estimator() {
 }
 
 #[test]
-fn mapping_pcd_uses_odom_origin_and_clears_on_invalid_input() {
+fn mapping_pcd_uses_odom_origin_and_preserves_recovery_on_invalid_input() {
     let dir = std::env::temp_dir().join(format!("fast-lio-adapter-{}", std::process::id()));
     let mut cfg = config(json!({
         "point_format":"XYZITRR","imu_accel_unit":"mps2","point_filter_num":1,"map_voxel_size":0.21
@@ -348,9 +380,10 @@ fn mapping_pcd_uses_odom_origin_and_clears_on_invalid_input() {
     {
         close(a, b, 2e-4);
     }
-    assert!(!dir.exists());
+    assert!(!dir.join("map.pcd").exists());
+    assert!(dir.join("map.partial.pcd").exists());
 
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let destination = dir.join("map.pcd");
     fs::write(&destination, "old map").unwrap();
     assert_eq!(engine.save_map().unwrap(), Some(destination.clone()));
@@ -369,19 +402,30 @@ fn mapping_pcd_uses_odom_origin_and_clears_on_invalid_input() {
                 .zip([8.0, 11.0, -0.5, 123.0])
                 .all(|(a, b)| (*a - b).abs() < 2e-4)
     }));
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
     assert!(engine.input_imu(b"{}").is_err());
     assert!(engine.save_map().is_err());
     assert_eq!(fs::read_to_string(&destination).unwrap(), pcd);
-    assert!(
-        engine
-            .input_cloud(&xyzitrr(10.0, &points()))
-            .unwrap()
-            .is_empty()
-    );
+    let partial = engine.save_recovery_map().unwrap().unwrap();
+    assert_eq!(partial, dir.join("map.partial.pcd"));
+    let (_, recovered) = partial_pcd(&partial);
+    let finished: Vec<[f32; 4]> = body
+        .lines()
+        .map(|line| {
+            let fields: Vec<f32> = line
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            fields.try_into().unwrap()
+        })
+        .collect();
+    assert_eq!(recovered, finished);
+    assert!(engine.input_cloud(&xyzitrr(10.0, &points())).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+include!("reliability.inc");
 
 #[test]
 fn drain_keeps_consuming_ready_scans_after_initialization_returns_no_output() {
@@ -411,8 +455,8 @@ fn drain_keeps_consuming_ready_scans_after_initialization_returns_no_output() {
             .unwrap()
             .is_empty()
     );
-    // Both previous scans are covered and consumed by the last IMU call.
-    // Keeping one queued would prevent the next pair from being accepted.
+    // Startup retains only the latest scan, then consumes it with full IMU
+    // coverage. Neither stale startup data nor initialization may block queues.
     assert!(
         engine
             .input_cloud(&mid360(10.3, &fixture))
@@ -530,3 +574,9 @@ fn overlapping_scans_use_the_original_begin_for_monotonicity() {
     // Begin advances but the packet ends within the already queued window.
     assert!(engine.input_cloud(&xyzitrr(1.09, &points())).is_err());
 }
+
+include!("tracking_recovery.inc");
+
+include!("warmup_recovery.inc");
+
+include!("auto_lines.inc");

@@ -10,6 +10,7 @@ use nalgebra::{Matrix3, Rotation3, UnitQuaternion, Vector3};
 use crate::{
     config::{Config, Mode},
     map::VoxelMap,
+    startup::Startup,
     wire::{self, CloudInput},
 };
 
@@ -26,6 +27,11 @@ pub struct Engine {
     rotation_base_imu: UnitQuaternion<f64>,
     imu_in_base: Vector3<f64>,
     last_scan: Option<(f64, f64)>,
+    last_seen_scan: Option<(f64, f64)>,
+    last_seen_imu: Option<f64>,
+    startup: Option<Startup>,
+    fault: Option<String>,
+    unmatched_scans: usize,
     scan_ends: VecDeque<f64>,
     imu_samples: VecDeque<ImuRaw>,
     reference: Option<OdomReference>,
@@ -39,10 +45,15 @@ impl Engine {
         let (rotation_base_imu, imu_in_base) = config.imu_mount();
         Ok(Self {
             core: LaserMapping::new(&config.core_config()),
+            startup: Some(Startup::new(config.max_buffered_imu)),
             config,
             rotation_base_imu,
             imu_in_base,
             last_scan: None,
+            last_seen_scan: None,
+            last_seen_imu: None,
+            fault: None,
+            unmatched_scans: 0,
             scan_ends: VecDeque::new(),
             imu_samples: VecDeque::new(),
             reference: None,
@@ -52,17 +63,19 @@ impl Engine {
     }
 
     pub fn input_cloud(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, String> {
+        self.check_fault()?;
         let result = self.accept_cloud(bytes).and_then(|()| self.drain());
-        if result.is_err() {
-            self.reset();
+        if let Err(error) = &result {
+            self.fail(error);
         }
         result
     }
 
     pub fn input_imu(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, String> {
+        self.check_fault()?;
         let result = self.accept_imu(bytes).and_then(|()| self.drain());
-        if result.is_err() {
-            self.reset();
+        if let Err(error) = &result {
+            self.fail(error);
         }
         result
     }
@@ -71,6 +84,7 @@ impl Engine {
         if self.config.mode == Mode::Nav {
             return Ok(None);
         }
+        self.check_fault()?;
         let dir = self
             .config
             .map_out
@@ -79,9 +93,44 @@ impl Engine {
         self.map.save(dir).map(Some)
     }
 
+    /// Save only accepted map frames, including after a terminal mapping error.
+    /// A partial file never replaces a completed map.pcd.
+    pub fn save_recovery_map(&self) -> Result<Option<PathBuf>, String> {
+        if self.config.mode == Mode::Nav {
+            return Ok(None);
+        }
+        let directory = self
+            .config
+            .map_out
+            .as_deref()
+            .ok_or("missing map output directory")?;
+        self.map.save_partial(directory).map(Some)
+    }
+
+    fn check_fault(&self) -> Result<(), String> {
+        if let Some(error) = &self.fault {
+            return Err(format!("mapping engine stopped after failure: {error}"));
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, error: &str) {
+        if self.config.mode == Mode::Mapping {
+            // Do not mix a newly initialized origin with this retained map.
+            self.fault = Some(error.to_owned());
+        } else {
+            self.reset();
+        }
+    }
+
     fn reset(&mut self) {
         self.core = LaserMapping::new(&self.config.core_config());
         self.last_scan = None;
+        self.last_seen_scan = None;
+        self.last_seen_imu = None;
+        self.startup = Some(Startup::new(self.config.max_buffered_imu));
+        self.fault = None;
+        self.unmatched_scans = 0;
         self.scan_ends.clear();
         self.imu_samples.clear();
         self.reference = None;
@@ -89,29 +138,89 @@ impl Engine {
         self.sequence = 0;
     }
 
+    fn recapture_warmup(&mut self) -> bool {
+        if self.sequence != 0 || self.startup.is_some() || self.fault.is_some() {
+            return false;
+        }
+        // No frame has been accepted yet, so this estimator's origin is still
+        // private and the external map is empty. If the first map insertion's
+        // checkpoint failed, fail() latched fault before any further input.
+        // Keep input timestamp checks and a bounded IMU history across retries.
+        let mut startup = Startup::new(self.config.max_buffered_imu);
+        for imu in self.imu_samples.drain(..) {
+            startup.push_imu(imu);
+        }
+        self.core = LaserMapping::new(&self.config.core_config());
+        self.last_scan = None;
+        self.scan_ends.clear();
+        self.reference = None;
+        self.unmatched_scans = 0;
+        self.startup = Some(startup);
+        true
+    }
+
     fn accept_cloud(&mut self, bytes: &[u8]) -> Result<(), String> {
         let previous_end = self.last_scan.map(|(_, end)| end);
+        let scan = wire::decode_cloud(bytes, &self.config, previous_end)?;
+        if let Some((previous_begin, previous_end)) = self.last_seen_scan {
+            check_progress(
+                "LiDAR",
+                previous_begin,
+                scan.raw_begin,
+                self.config.max_sensor_gap_s,
+            )?;
+            if scan.end <= previous_end {
+                return Err("LiDAR scan-end timestamp did not advance".into());
+            }
+        }
+        self.last_seen_scan = Some((scan.raw_begin, scan.end));
+        if let Some(startup) = &mut self.startup {
+            startup.push_cloud(scan);
+            return self.try_startup();
+        }
+        let backlog = self.core.pending_scans() >= self.config.max_buffered_scans
+            || self
+                .imu_samples
+                .back()
+                .is_some_and(|imu| scan.raw_begin - imu.stamp > self.config.max_sensor_gap_s);
+        if backlog && self.recapture_warmup() {
+            // The old estimator's endpoint may have clipped an overlapping
+            // packet. A fresh estimator needs its original points and begin.
+            let scan = wire::decode_cloud(bytes, &self.config, None)?;
+            self.startup.as_mut().unwrap().push_cloud(scan);
+            return self.try_startup();
+        }
+        self.enqueue_cloud(scan)
+    }
+
+    fn enqueue_cloud(&mut self, scan: wire::DecodedCloud) -> Result<(), String> {
         let wire::DecodedCloud {
             cloud,
             raw_begin: begin,
             end,
-        } = wire::decode_cloud(bytes, &self.config, previous_end)?;
-        let limit = self.config.max_sensor_gap_s;
-        if let Some((previous_begin, previous_end)) = self.last_scan {
-            check_progress("LiDAR", previous_begin, begin, limit)?;
-            if end <= previous_end {
-                return Err("LiDAR scan-end timestamp did not advance".into());
-            }
-        }
+        } = scan;
         if self
             .imu_samples
             .back()
-            .is_some_and(|imu| begin - imu.stamp > limit)
+            .is_some_and(|imu| begin - imu.stamp > self.config.max_sensor_gap_s)
         {
             return Err("IMU stream stopped before the incoming LiDAR scan".into());
         }
         if self.core.pending_scans() >= self.config.max_buffered_scans {
             return Err("LiDAR scan buffer limit exceeded".into());
+        }
+        if self.config.n_scans.is_none() {
+            // Decode and admission checks have succeeded for the entire scan.
+            // This is observed-ID capacity, not an estimate of physical beams.
+            // Resize scratch buffers in place; preserve the running estimator.
+            let required = match &cloud {
+                CloudInput::Mid360(scan) => scan.points.iter().map(|p| usize::from(p.line)).max(),
+                CloudInput::Xyzitrr(scan) => scan.points.iter().map(|p| usize::from(p.ring)).max(),
+            }
+            .map_or(1, |id| id + 1);
+            if required > self.core.preprocess.n_scans {
+                self.core.preprocess.set_n_scans(required);
+            }
         }
         match cloud {
             CloudInput::Mid360(scan) => self.core.add_lidar_avia_with_end(&scan, end),
@@ -125,13 +234,25 @@ impl Engine {
 
     fn accept_imu(&mut self, bytes: &[u8]) -> Result<(), String> {
         let imu = wire::decode_imu(bytes, &self.config)?;
-        let limit = self.config.max_sensor_gap_s;
-        if let Some(previous) = self.imu_samples.back() {
-            check_progress("IMU", previous.stamp, imu.stamp, limit)?;
+        if let Some(previous) = self.last_seen_imu {
+            check_progress("IMU", previous, imu.stamp, self.config.max_sensor_gap_s)?;
+        }
+        self.last_seen_imu = Some(imu.stamp);
+        if let Some(startup) = &mut self.startup {
+            startup.push_imu(imu);
+            return self.try_startup();
+        }
+        let backlog = self.core.pending_imus() >= self.config.max_buffered_imu
+            || self
+                .last_scan
+                .is_some_and(|(_, end)| imu.stamp - end > self.config.max_sensor_gap_s);
+        if backlog && self.recapture_warmup() {
+            self.startup.as_mut().unwrap().push_imu(imu);
+            return self.try_startup();
         }
         if self
             .last_scan
-            .is_some_and(|(_, end)| imu.stamp - end > limit)
+            .is_some_and(|(_, end)| imu.stamp - end > self.config.max_sensor_gap_s)
         {
             return Err("LiDAR stream stopped before the incoming IMU sample".into());
         }
@@ -141,6 +262,18 @@ impl Engine {
         self.core.add_imu(&imu);
         self.imu_samples.push_back(imu);
         Ok(())
+    }
+
+    fn try_startup(&mut self) -> Result<(), String> {
+        let Some((scan, imus)) = self.startup.as_mut().and_then(Startup::take_ready) else {
+            return Ok(());
+        };
+        self.startup = None;
+        for imu in &imus {
+            self.core.add_imu(imu);
+        }
+        self.imu_samples = imus;
+        self.enqueue_cloud(scan)
     }
 
     fn drain(&mut self) -> Result<Vec<Frame>, String> {
@@ -162,6 +295,9 @@ impl Engine {
             }
             let state = self.core.kf.get_x();
             check_state(state)?;
+            if !self.core.kf.get_p().iter().all(|value| value.is_finite()) {
+                return Err("nonfinite FAST-LIO estimator covariance".into());
+            }
             let (base_position, base_rotation) =
                 base_pose(state, self.rotation_base_imu, self.imu_in_base);
             if self.reference.is_none() && self.core.ikdtree.root.is_some() {
@@ -178,8 +314,13 @@ impl Engine {
                 )?);
             }
             let Some(result) = result else { continue };
-            if result.effct_feat_num == 0 || !result.res_mean.is_finite() {
-                return Err("FAST-LIO found no usable LiDAR correspondences".into());
+            if !accept_matches(
+                result.effct_feat_num,
+                result.res_mean,
+                &mut self.unmatched_scans,
+                self.config.max_consecutive_unmatched_scans,
+            )? {
+                continue;
             }
             let processed = self
                 .core
@@ -215,7 +356,19 @@ impl Engine {
                 position,
             )?;
             if self.config.mode == Mode::Mapping {
-                self.map.insert(&world, self.config.map_voxel_size)?;
+                self.map.insert(
+                    &world,
+                    self.config.map_voxel_size,
+                    self.config.max_map_voxels,
+                )?;
+                if self.sequence % self.config.map_checkpoint_frames == 0 {
+                    if let Some(path) = self.save_recovery_map()? {
+                        eprintln!(
+                            "fast_lio_dora_node: checkpointed incomplete map {}",
+                            path.display()
+                        );
+                    }
+                }
             }
             frames.push(Frame {
                 odom,
@@ -226,6 +379,33 @@ impl Engine {
         }
         Ok(frames)
     }
+}
+
+// A zero-match update is a recoverable tracking outage, not an input parse
+// failure. Never publish its IMU-only prediction as a matched LiDAR pose.
+fn accept_matches(
+    count: usize,
+    residual: f64,
+    streak: &mut usize,
+    limit: usize,
+) -> Result<bool, String> {
+    if !residual.is_finite() {
+        return Err("nonfinite FAST-LIO correspondence residual".into());
+    }
+    if count > 0 {
+        *streak = 0;
+        return Ok(true);
+    }
+    *streak += 1;
+    if *streak >= limit {
+        return Err(format!(
+            "FAST-LIO found no usable LiDAR correspondences for {streak} consecutive scans"
+        ));
+    }
+    if streak.is_power_of_two() {
+        eprintln!("fast_lio_dora_node: skipping unmatched scan (consecutive {streak}/{limit})");
+    }
+    Ok(false)
 }
 
 fn check_progress(sensor: &str, previous: f64, current: f64, limit: f64) -> Result<(), String> {
@@ -364,4 +544,57 @@ fn xyzi(point: Vector3<f64>, intensity: f32) -> Result<[f32; 4], String> {
 #[cfg(test)]
 mod tests {
     include!("../tests/adapter_math.inc");
+    include!("../tests/auto_lines_engine.inc");
+
+    #[test]
+    fn initialization_without_output_still_rejects_nonfinite_covariance() {
+        use fast_lio::types::{StandardMsg, StdPointMsg};
+        let mut engine =
+            Engine::new(Config::from_json(br#"{"point_format":"XYZITRR"}"#).unwrap()).unwrap();
+        let imu = ImuRaw {
+            stamp: 1.1,
+            acc: [0.0, 0.0, 9.81],
+            gyr: [0.0; 3],
+        };
+        engine.core.add_imu(&imu);
+        engine.imu_samples.push_back(imu);
+        engine
+            .core
+            .add_lidar_standard_with_end(
+                &StandardMsg {
+                    stamp: 1.0,
+                    points: vec![StdPointMsg {
+                        x: 2.0,
+                        y: 0.0,
+                        z: 0.0,
+                        intensity: 1.0,
+                        time: 0.05,
+                        ring: 0,
+                    }],
+                },
+                1.05,
+            )
+            .unwrap();
+        engine.scan_ends.push_back(1.05);
+        let mut covariance = *engine.core.kf.get_p();
+        covariance[(0, 0)] = f64::NAN;
+        engine.core.kf.change_p(covariance);
+        let error = engine
+            .drain()
+            .err()
+            .expect("initialization is not permission to retain a corrupt covariance");
+        assert!(error.contains("covariance"), "{error}");
+        assert_eq!(engine.core.pending_scans(), 0);
+    }
+
+    #[test]
+    fn nonfinite_residual_is_fatal_even_when_no_matches_exist() {
+        for count in [0, 12] {
+            for residual in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut streak = 0;
+                assert!(super::accept_matches(count, residual, &mut streak, 10).is_err());
+                assert_eq!(streak, 0);
+            }
+        }
+    }
 }

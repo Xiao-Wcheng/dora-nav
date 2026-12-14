@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -302,6 +303,17 @@ def test_mapping_stop_writes_a_transformed_pcd(run_node, tmp_path):
         ([(b"C", b"")], {}, "input closed"),
         ([(b"E", b"")], {}, "Dora error event"),
         ([(b"P", b"invalid"), (b"S", b"")], {}, "pointcloud"),
+        ([(b"M", b"{}")], {}, "imu"),
+        ([(b"M", json.dumps({
+            "header": {"timestamp": 1.795, "frame_id": "imu"},
+            "linear_acceleration": {"x": 0, "y": 0, "z": 1},
+            "angular_velocity": {"x": 0, "y": 0, "z": 0},
+        }).encode())], {}, "timestamp did not advance"),
+        ([(b"M", json.dumps({
+            "header": {"timestamp": 5.0, "frame_id": "imu"},
+            "linear_acceleration": {"x": 0, "y": 0, "z": 1},
+            "angular_velocity": {"x": 0, "y": 0, "z": 0},
+        }).encode())], {}, "timestamp gap exceeded"),
         ([(b"S", b"")], {"STUB_FAIL_SEND": "2"}, "cloud_body"),
     ],
 )
@@ -317,9 +329,78 @@ def test_mapping_failure_keeps_existing_pcd(run_node, tmp_path, tail, extra_env,
     assert result.returncode != 0
     assert reason in result.stderr
     assert path.read_bytes() == original
+    partial = (tmp_path / "map.partial.pcd").read_bytes()
+    header, body = partial.split(b"DATA binary\n", 1)
+    assert b"incomplete partial" in header
+    count = int(next(line.split()[1] for line in header.splitlines() if line.startswith(b"POINTS ")))
+    assert count > 1 and len(body) == count * 16
+    assert all(math.isfinite(value) for point in struct.iter_unpack("<ffff", body) for value in point)
     assert outputs and outputs[0][0] == "odom"
     assert calls.count("F") == calls.count("E")
     assert calls.endswith("C")
     if extra_env:
         assert len(outputs) == 1
         assert calls.endswith("FOOC")
+
+
+def test_mapping_error_before_any_points_preserves_both_old_artifacts(run_node, tmp_path):
+    for name in ("map.pcd", "map.partial.pcd"):
+        (tmp_path / name).write_text("previous " + name)
+    result, _, _ = run_node([(b"M", b"{}")], mapping=True)
+    assert result.returncode != 0 and "imu" in result.stderr
+    for name in ("map.pcd", "map.partial.pcd"):
+        assert (tmp_path / name).read_text() == "previous " + name
+
+
+def test_mapping_capacity_error_recovers_without_marking_complete(run_node, tmp_path):
+    result, outputs, _ = run_node(
+        [*stationary_sensor_events(), (b"S", b"")], mapping=True,
+        config='{"point_filter_num":1,"max_map_voxels":1}',
+    )
+    assert result.returncode != 0 and "voxel limit exceeded" in result.stderr
+    assert not (tmp_path / "map.pcd").exists()
+
+
+@pytest.mark.parametrize("burst", ["pointcloud", "imu"])
+def test_sensor_backlog_after_first_sync_still_recovers_before_first_output(run_node, burst):
+    events = list(stationary_sensor_events())
+    prefix, tail = events[:21], events[21:]
+    clouds = [event for event in tail if event[0] == b"P"]
+    imus = [event for event in tail if event[0] == b"M"]
+    reordered = clouds + imus if burst == "pointcloud" else imus + clouds
+    resumed = []
+    for code, payload in stationary_sensor_events():
+        if code == b"P":
+            payload = bytearray(payload)
+            stamp = struct.unpack_from("<d", payload, 8)[0]
+            struct.pack_into("<d", payload, 8, stamp + 1.0)
+        else:
+            message = json.loads(payload)
+            message["header"]["timestamp"] += 1.0
+            payload = json.dumps(message).encode()
+        resumed.append((code, payload))
+    result, outputs, _ = run_node(
+        [*prefix, *reordered, *resumed, (b"S", b"")],
+        config='{"point_filter_num":1,"max_buffered_scans":2,"max_buffered_imu":32}',
+    )
+    assert result.returncode == 0, result.stderr
+    odoms = [json.loads(payload) for port, payload in outputs if port == "odom"]
+    assert len(odoms) >= 2
+    assert odoms[0]["header"]["seq"] == 0
+    stamps = [odom["header"]["timestamp"] for odom in odoms]
+    assert all(a < b for a, b in zip(stamps, stamps[1:]))
+
+
+def test_odometry_session_is_stable_and_changes_across_process_restarts(run_node):
+    sessions = []
+    for _ in range(2):
+        result, outputs, _ = run_node([*stationary_sensor_events("MID360"), (b"S", b"")])
+        assert result.returncode == 0, result.stderr
+        odoms = [json.loads(payload) for port, payload in outputs if port == "odom"]
+        assert len(odoms) >= 2
+        current = {odom["odom_session"] for odom in odoms}
+        assert len(current) == 1
+        session = current.pop()
+        assert len(session) == 32 and all(c in "0123456789abcdef" for c in session)
+        sessions.append(session)
+    assert sessions[0] != sessions[1]

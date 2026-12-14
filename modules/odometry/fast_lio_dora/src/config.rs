@@ -45,7 +45,8 @@ pub struct Config {
     pub(crate) imu_accel_unit: AccelUnit,
     lidar_imu: [f64; 12],
     imu_in_base: [f64; 6],
-    pub(crate) n_scans: usize,
+    /// None infers capacity from validated line/ring IDs; Some stays strict.
+    pub(crate) n_scans: Option<usize>,
     scan_rate: i32,
     point_filter_num: i32,
     blind: f64,
@@ -65,6 +66,9 @@ pub struct Config {
     pub(crate) max_buffered_scans: usize,
     pub(crate) max_sensor_gap_s: f64,
     pub(crate) map_voxel_size: f64,
+    pub(crate) max_map_voxels: usize,
+    pub(crate) map_checkpoint_frames: u64,
+    pub(crate) max_consecutive_unmatched_scans: usize,
 }
 
 impl Default for Config {
@@ -78,7 +82,7 @@ impl Default for Config {
             imu_accel_unit: AccelUnit::G,
             lidar_imu: [0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.],
             imu_in_base: [0.; 6],
-            n_scans: 16,
+            n_scans: None,
             scan_rate: 10,
             point_filter_num: 2,
             blind: 0.15,
@@ -98,6 +102,9 @@ impl Default for Config {
             max_buffered_scans: 16,
             max_sensor_gap_s: 2.0,
             map_voxel_size: 0.1,
+            max_map_voxels: 1_000_000,
+            map_checkpoint_frames: 100,
+            max_consecutive_unmatched_scans: 10,
         }
     }
 }
@@ -156,12 +163,15 @@ impl Config {
                 "fov_deg must be 180; the core does not apply a configurable field of view".into(),
             );
         }
-        if !(1..=256).contains(&self.n_scans)
+        if self.n_scans.is_some_and(|n| !(1..=256).contains(&n))
             || self.scan_rate <= 0
             || self.point_filter_num <= 0
             || !(1..=100).contains(&self.max_iteration)
             || self.max_buffered_imu == 0
             || self.max_buffered_scans == 0
+            || self.max_map_voxels == 0
+            || self.map_checkpoint_frames == 0
+            || self.max_consecutive_unmatched_scans == 0
         {
             return Err("invalid scan, filter, iteration or buffer size".into());
         }
@@ -205,7 +215,8 @@ impl Config {
             timestamp_unit,
             point_filter_num: self.point_filter_num,
             blind: self.blind,
-            n_scans: self.n_scans,
+            // Grow from the minimum rather than allocating for all possible IDs.
+            n_scans: self.n_scans.unwrap_or(1),
             scan_rate: self.scan_rate,
             filter_size_surf: self.filter_size_surf,
             filter_size_map: self.filter_size_map,

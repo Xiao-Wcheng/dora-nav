@@ -2,6 +2,7 @@
 
 use fast_lio_dora::{Engine, Frame};
 use std::ffi::{c_char, c_int, c_void};
+use std::io::Read;
 use std::ptr::{self, NonNull};
 use std::slice;
 
@@ -32,13 +33,24 @@ const ERROR: c_int = 3;
 const MAX_ID_BYTES: usize = 256;
 const MAX_DATA_BYTES: usize = 64 * 1024 * 1024;
 
-struct Context(NonNull<c_void>);
+// A token identifies one local odometry origin. Random bytes avoid collisions
+// across crash-restarts without a writable state file or wall-clock assumptions.
+fn new_odom_session() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .map_err(|e| format!("cannot create odometry session: {e}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+struct Context(NonNull<c_void>, String);
 
 impl Context {
     fn start() -> Result<Self, String> {
+        let session = new_odom_session()?;
         // SAFETY: The SDK creates a new, exclusively owned context.
         NonNull::new(unsafe { init_dora_context_from_env() })
-            .map(Self)
+            .map(|pointer| Self(pointer, session))
             .ok_or_else(|| "failed to initialize Dora context".into())
     }
 
@@ -51,8 +63,20 @@ impl Context {
     }
 
     fn send_frame(&mut self, frame: Frame) -> Result<(), String> {
+        // This optional legacy /1 field is added at the process boundary. The
+        // estimator library remains independent of Dora process lifetimes.
+        let mut odom: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&frame.odom)
+                .map_err(|e| format!("cannot tag odometry session: {e}"))?;
+        // Retain raw JSON values so tagging cannot round the scan timestamp or
+        // change the estimator's numeric output during a parse/encode roundtrip.
+        let session = serde_json::value::to_raw_value(&self.1)
+            .map_err(|e| format!("cannot encode odometry session: {e}"))?;
+        odom.insert("odom_session".into(), session);
+        let odom = serde_json::to_vec(&odom)
+            .map_err(|e| format!("cannot serialize odometry session: {e}"))?;
         for (id, bytes) in [
-            ("odom", frame.odom),
+            ("odom", odom),
             ("cloud_body", frame.cloud_body),
             ("cloud_world", frame.cloud_world),
         ] {
@@ -142,6 +166,22 @@ impl Drop for Event {
 }
 
 pub fn run(mut engine: Engine) -> Result<(), String> {
+    match run_loop(&mut engine) {
+        Ok(()) => Ok(()),
+        Err(error) => match engine.save_recovery_map() {
+            Ok(Some(path)) => Err(format!(
+                "{error}; recovered incomplete map at {}",
+                path.display()
+            )),
+            Ok(None) => Err(error),
+            Err(recovery_error) => Err(format!(
+                "{error}; incomplete map recovery failed: {recovery_error}"
+            )),
+        },
+    }
+}
+
+fn run_loop(engine: &mut Engine) -> Result<(), String> {
     let mut context = Context::start()?;
     loop {
         let frames = match context.next()?.into_message()? {

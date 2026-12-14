@@ -44,6 +44,10 @@ observe:
   lio_odom: fast_lio/odom
 nodes:
 - id: fast_lio
+  # Consumers reset their local history/transform/trust on odom_session changes.
+  restart_policy: on-failure
+  restart_delay: 1.0
+  max_restart_delay: 10.0
   path: ../../build/modules/odometry/fast_lio_dora/fast_lio_dora_node
   args: '@GEN@/fast_lio.json'
   inputs:

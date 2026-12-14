@@ -1,3 +1,18 @@
+--- a/src/esekf.rs
++++ b/src/esekf.rs
+@@ -250,8 +250,10 @@
+                 }
+                 let kres = k_ * h_x_cur;
+                 k_x.fill(0.0);
+-                for i in 0..STATE_N {
+-                    for j in 0..dof_measurement {
++                // K*H is STATE_N x STATE_N, regardless of the number of
++                // correspondences. Sparse scans may constrain any state column.
++                for i in 0..STATE_N {
++                    for j in 0..STATE_N {
+                         k_x[(i, j)] = kres[(i, j)];
+                     }
+                 }
 --- a/src/imu_processing.rs
 +++ b/src/imu_processing.rs
 @@ -119,11 +119,16 @@
@@ -436,3 +451,558 @@
      pub fn set(&mut self, feat_en: bool, lid_type: LidarType, bld: f64, pfilt_num: i32) {
          self.feature_enabled = feat_en;
          self.lidar_type = lid_type;
+@@ -116,15 +123,14 @@
+         self.pl_corn.clear();
+         self.pl_full.clear();
+         let plsize = msg.points.len();
+-        self.pl_corn.reserve(plsize);
+         self.pl_surf.reserve(plsize);
+-        self.pl_full.resize(plsize, PointType::default());
+         for i in 0..self.n_scans {
+             self.pl_buff[i].clear();
+-            self.pl_buff[i].reserve(plsize);
+         }
+ 
+         if self.feature_enabled {
++            self.pl_corn.reserve(plsize);
++            self.pl_full.resize(plsize, PointType::default());
+             for i in 1..plsize {
+                 let p = &msg.points[i];
+                 let line_ok = (p.line as usize) < self.n_scans;
+@@ -167,31 +173,34 @@
+             }
+         } else {
+             let mut valid_num = 0u32;
++            let mut previous = PointType::default();
+             for i in 1..plsize {
+                 let p = &msg.points[i];
++                // The original full-scan buffer left skipped entries at zero.
++                // Retain that immediate predecessor for duplicate detection.
++                let mut added = PointType::default();
+                 let line_ok = (p.line as usize) < self.n_scans;
+                 let tag = (p.tag & 0x30) == 0x10 || (p.tag & 0x30) == 0x00;
+                 if line_ok && tag {
+                     valid_num += 1;
+                     if valid_num.is_multiple_of(self.point_filter_num as u32) {
+-                        self.pl_full[i].x = p.x;
+-                        self.pl_full[i].y = p.y;
+-                        self.pl_full[i].z = p.z;
+-                        self.pl_full[i].intensity = p.reflectivity as f32;
+-                        self.pl_full[i].curvature = p.offset_time as f32 / 1_000_000.0;
+-                        let is_new = (self.pl_full[i].x - self.pl_full[i - 1].x).abs() > 1e-7
+-                            || (self.pl_full[i].y - self.pl_full[i - 1].y).abs() > 1e-7
+-                            || (self.pl_full[i].z - self.pl_full[i - 1].z).abs() > 1e-7;
++                        added.x = p.x;
++                        added.y = p.y;
++                        added.z = p.z;
++                        added.intensity = p.reflectivity as f32;
++                        added.curvature = p.offset_time as f32 / 1_000_000.0;
++                        let is_new = (added.x - previous.x).abs() > 1e-7
++                            || (added.y - previous.y).abs() > 1e-7
++                            || (added.z - previous.z).abs() > 1e-7;
+                         if is_new {
+-                            let r2 = self.pl_full[i].x * self.pl_full[i].x
+-                                + self.pl_full[i].y * self.pl_full[i].y
+-                                + self.pl_full[i].z * self.pl_full[i].z;
++                            let r2 = added.x * added.x + added.y * added.y + added.z * added.z;
+                             if (r2 as f64) > (self.blind * self.blind) {
+-                                self.pl_surf.push(self.pl_full[i]);
++                                self.pl_surf.push(added);
+                             }
+                         }
+                     }
+                 }
++                previous = added;
+             }
+         }
+     }
+@@ -645,7 +654,7 @@
+     ) -> i32 {
+         let mut group_dis = self.dis_a * types[i_cur].range + self.dis_b;
+         group_dis = group_dis * group_dis;
+-        let mut two_dis = 0.0f64;
++        let mut two_dis: f64;
+         let mut disarr: Vec<f64> = Vec::with_capacity(20);
+ 
+         *i_nex = i_cur;
+@@ -660,7 +669,11 @@
+ 
+         loop {
+             if i_cur >= pl.len() || *i_nex >= pl.len() {
+-                break;
++                // Exhaustion is not a valid endpoint. Reject this incomplete
++                // group before geometry or the caller's inclusive marking
++                // can index one past the scan line.
++                *curr_direct = [0.0, 0.0, 0.0];
++                return 0;
+             }
+             if types[*i_nex].range < self.blind {
+                 *curr_direct = [0.0, 0.0, 0.0];
+@@ -782,3 +795,155 @@
+         Self::new()
+     }
+ }
++
++#[cfg(test)]
++mod allocation_tests {
++    use super::*;
++    use crate::types::AviaPointMsg;
++
++    fn scan(count: usize, n_scans: usize) -> AviaMsg {
++        AviaMsg {
++            stamp: 1.0,
++            points: (0..count)
++                .map(|i| AviaPointMsg {
++                    x: if i + n_scans >= count {
++                        1_000_000.0
++                    } else {
++                        5.0 + (i / n_scans) as f32 * 0.01
++                    },
++                    y: (i % n_scans) as f32 * 0.1,
++                    z: 0.5,
++                    reflectivity: (i % 255) as u8,
++                    tag: 0x10,
++                    line: (i % n_scans) as u8,
++                    offset_time: (i * 500) as u32,
++                })
++                .collect(),
++        }
++    }
++
++    // A scan without features must not allocate point arrays for extraction.
++    #[test]
++    fn avia_without_features_allocates_only_surface_points() {
++        for n_scans in [16, 128] {
++            for count in [20_000, 200_000] {
++                let mut pre = Preprocess::new();
++                pre.set_n_scans(n_scans);
++                let out = pre.process_avia(&scan(count, n_scans));
++                assert_eq!(out.len(), count - 1);
++                let unused = pre.pl_full.capacity()
++                    + pre.pl_corn.capacity()
++                    + pre.pl_buff.iter().map(Vec::capacity).sum::<usize>();
++                assert_eq!(
++                    unused, 0,
++                    "unused scratch points for {n_scans} lines / {count} points"
++                );
++            }
++        }
++    }
++
++    // Each line must grow with its points, rather than reserving a whole scan.
++    #[test]
++    fn avia_feature_line_capacity_scales_with_total_points() {
++        for n_scans in [16, 128] {
++            for count in [20_000, 200_000] {
++                let mut pre = Preprocess::new();
++                pre.set_n_scans(n_scans);
++                pre.feature_enabled = true;
++                let out = pre.process_avia(&scan(count, n_scans));
++                assert!(!out.is_empty());
++                let line_capacity: usize = pre.pl_buff.iter().map(Vec::capacity).sum();
++                assert!(
++                    line_capacity <= 2 * count + 4 * n_scans,
++                    "{line_capacity} line points reserved for {n_scans} lines / {count} input points"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn avia_filter_preserves_sparse_predecessor_and_valid_counter() {
++        let mut msg = scan(13, 16);
++        for (i, p) in msg.points.iter_mut().enumerate() {
++            p.x = [
++                99.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0, 2.0, 0.0, 0.001, 2.0, 2.0,
++            ][i];
++            p.y = 0.0;
++            p.z = 0.0;
++        }
++        msg.points[5].tag = 0x20;
++        msg.points[8].line = 128;
++        for (filter, expected) in [(1, vec![1, 7, 11]), (2, vec![2, 4, 7, 12])] {
++            let mut pre = Preprocess::new();
++            pre.set_n_scans(16);
++            pre.blind = 0.1;
++            pre.point_filter_num = filter;
++            let out = pre.process_avia(&msg);
++            let reflectivities: Vec<_> = out.iter().map(|p| p.intensity as u8).collect();
++            assert_eq!(reflectivities, expected);
++        }
++    }
++}
++
++#[cfg(test)]
++mod plane_boundary_tests {
++    use super::*;
++    fn line(step: f32, count: usize) -> (Vec<PointType>, Vec<OrgType>) {
++        let points: Vec<_> = (0..count)
++            .map(|i| PointType::new(5.0 + i as f32 * step, 0.0, 0.0))
++            .collect();
++        let types = (0..count)
++            .map(|i| OrgType {
++                range: points[i].x as f64,
++                dista: if i + 1 < count {
++                    let d = points[i + 1].x - points[i].x;
++                    (d * d) as f64
++                } else {
++                    0.0
++                },
++                ..OrgType::default()
++            })
++            .collect();
++        (points, types)
++    }
++    #[test]
++    fn incomplete_plane_tail_is_rejected_without_dereferencing_one_past_end() {
++        let p = Preprocess::new();
++        let (points, types) = line(0.001, 12);
++        let mut next = 0;
++        let mut direction = [1.0, 2.0, 3.0];
++        assert_eq!(
++            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
++            0
++        );
++        assert_eq!(next, points.len());
++        assert_eq!(direction, [0.0; 3]);
++    }
++    #[test]
++    fn a_valid_endpoint_at_the_last_point_remains_a_plane() {
++        let p = Preprocess::new();
++        let (points, types) = line(0.0625, 9);
++        let mut next = 0;
++        let mut direction = [0.0; 3];
++        assert_eq!(
++            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
++            1
++        );
++        assert_eq!(next, points.len() - 1);
++        assert_eq!(direction, [1.0, 0.0, 0.0]);
++    }
++    #[test]
++    fn blind_point_still_rejects_and_clears_direction() {
++        let p = Preprocess::new();
++        let (points, mut types) = line(0.01, 16);
++        types[3].range = 0.0;
++        let mut next = 0;
++        let mut direction = [1.0; 3];
++        assert_eq!(
++            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
++            2
++        );
++        assert_eq!(next, 3);
++        assert_eq!(direction, [0.0; 3]);
++    }
++}
+--- /dev/null
++++ b/tests/feature_boundaries.rs
+@@ -0,0 +1,105 @@
++//! Feature extraction must handle a smooth plane ending at the scan boundary.
++use fast_lio::{
++    preprocess::Preprocess,
++    types::{AviaMsg, AviaPointMsg, LidarType, PointType, StandardMsg, StdPointMsg, TimeUnit},
++};
++
++fn preprocessor(kind: LidarType, lines: usize) -> Preprocess {
++    let mut p = Preprocess::new();
++    p.set_n_scans(lines);
++    p.feature_enabled = true;
++    p.lidar_type = kind;
++    p.time_unit = TimeUnit::Sec;
++    p.point_filter_num = 1;
++    p
++}
++fn avia(count: usize, lines: usize) -> AviaMsg {
++    AviaMsg {
++        stamp: 1.0,
++        points: (0..count)
++            .map(|i| AviaPointMsg {
++                x: 5.0 + (i / lines) as f32 * 0.01,
++                y: (i % lines) as f32 * 0.1,
++                z: 0.5,
++                reflectivity: 42,
++                tag: 0x10,
++                line: (i % lines) as u8,
++                offset_time: (i * 500) as u32,
++            })
++            .collect(),
++    }
++}
++fn standard(count: usize, lines: usize) -> StandardMsg {
++    StandardMsg {
++        stamp: 1.0,
++        points: (0..count)
++            .map(|i| StdPointMsg {
++                x: 5.0 + (i / lines) as f32 * 0.01,
++                y: (i % lines) as f32 * 0.1,
++                z: 0.5,
++                intensity: 42.0,
++                ring: (i % lines) as u16,
++                time: (i + 1) as f32 * 0.000_000_5,
++            })
++            .collect(),
++    }
++}
++fn finite(points: &[PointType]) {
++    for p in points {
++        assert!(
++            [
++                p.x,
++                p.y,
++                p.z,
++                p.intensity,
++                p.curvature,
++                p.normal_x,
++                p.normal_y,
++                p.normal_z
++            ]
++            .iter()
++            .all(|x| x.is_finite())
++        );
++    }
++}
++#[test]
++fn avia_smooth_planes_can_end_without_a_distant_sentinel() {
++    for lines in [16, 128] {
++        let mut p = preprocessor(LidarType::Avia, lines);
++        let cloud = p.process_avia(&avia(20_000, lines));
++        assert!(!cloud.is_empty(), "valid interior planes must be kept");
++        finite(&cloud);
++    }
++}
++#[test]
++fn ouster_smooth_planes_can_end_without_a_distant_sentinel() {
++    let mut p = preprocessor(LidarType::Oust64, 16);
++    let cloud = p.process_standard(&standard(20_000, 16));
++    assert!(!cloud.is_empty());
++    finite(&cloud);
++}
++#[test]
++fn velodyne_smooth_planes_can_end_without_a_distant_sentinel() {
++    let mut p = preprocessor(LidarType::Velo16, 16);
++    let cloud = p.process_standard(&standard(20_000, 16));
++    assert!(!cloud.is_empty());
++    finite(&cloud);
++}
++#[test]
++fn short_and_blind_lines_do_not_panic() {
++    for count in 0..=24 {
++        let mut p = preprocessor(LidarType::Avia, 1);
++        finite(&p.process_avia(&avia(count, 1)));
++        for kind in [LidarType::Oust64, LidarType::Velo16] {
++            let mut p = preprocessor(kind, 1);
++            finite(&p.process_standard(&standard(count, 1)));
++            let mut blind = standard(count, 1);
++            for point in &mut blind.points {
++                point.x = 0.0;
++                point.y = 0.0;
++                point.z = 0.0;
++            }
++            assert!(p.process_standard(&blind).is_empty());
++        }
++    }
++}
+--- /dev/null
++++ b/tests/review_low_features.rs
+@@ -0,0 +1,201 @@
++//! Sparse LiDAR updates must retain all twelve state columns of K*H.
++//! References below use a scalar closed form and a 2x2 information posterior,
++//! so they do not reproduce the implementation's dynamic matrix operations.
++use fast_lio::esekf::{EseKf, STATE_N};
++use nalgebra::{DMatrix, DVector};
++
++const R: f64 = 0.001;
++
++fn assert_close(actual: f64, expected: f64, label: &str) {
++    assert!(
++        (actual - expected).abs() < 1e-9,
++        "{label}: got {actual}, expected {expected}"
++    );
++}
++
++fn zero_residual_posterior(m: usize) {
++    let mut kf = EseKf::default();
++    let mut solve = 0.0;
++    kf.update_iterated_dyn_share_modified(R, &mut solve, |_state, share| {
++        share.h = DVector::zeros(m);
++        share.h_x = DMatrix::zeros(m, 12);
++        for row in 0..m {
++            share.h_x[(row, 11)] = 1.0;
++        }
++    });
++    // m independent unit measurements of extrinsic translation z, prior P=I.
++    // P_post[11,11] = 1/(1 + m/R); every other entry is unchanged.
++    for i in 0..STATE_N {
++        for j in 0..STATE_N {
++            let expected = if i != j {
++                0.0
++            } else if i == 11 {
++                R / (R + m as f64)
++            } else {
++                1.0
++            };
++            assert_close(kf.p[(i, j)], expected, &format!("m={m} P[{i},{j}]"));
++        }
++    }
++}
++
++fn nonzero_residual_batch_posterior(m: usize) {
++    let prior = [0.3, -0.2];
++    let target = [-0.4, 0.8];
++    let mut rows = Vec::new();
++    let (mut aa, mut ab, mut bb) = (1.0, 0.0, 1.0);
++    let (mut rhs_a, mut rhs_b) = (prior[0], prior[1]);
++    for i in 0..m {
++        let a = if i % 2 == 0 { 1.0 } else { 0.5 };
++        let b = 1.0 + (i % 3) as f64 * 0.25;
++        let z = a * target[0] + b * target[1];
++        rows.push((a, b, z));
++        aa += a * a / R;
++        ab += a * b / R;
++        bb += b * b / R;
++        rhs_a += a * z / R;
++        rhs_b += b * z / R;
++    }
++    // Independent analytic batch posterior for two Euclidean state entries:
++    // A = I + sum(h*h^T)/R; mu = inverse(A)*(prior + sum(h*z)/R).
++    let det = aa * bb - ab * ab;
++    let expected_mean = [
++        (bb * rhs_a - ab * rhs_b) / det,
++        (aa * rhs_b - ab * rhs_a) / det,
++    ];
++    let expected_p = [[bb / det, -ab / det], [-ab / det, aa / det]];
++    let mut kf = EseKf::default();
++    kf.x.offset_t_l_i[0] = prior[0];
++    kf.x.offset_t_l_i[2] = prior[1];
++    let mut solve = 0.0;
++    kf.update_iterated_dyn_share_modified(R, &mut solve, |state, share| {
++        share.h = DVector::zeros(m);
++        share.h_x = DMatrix::zeros(m, 12);
++        for (i, &(a, b, z)) in rows.iter().enumerate() {
++            share.h_x[(i, 9)] = a;
++            share.h_x[(i, 11)] = b;
++            share.h[i] = z - a * state.offset_t_l_i[0] - b * state.offset_t_l_i[2];
++        }
++    });
++    for i in 0..2 {
++        assert_close(
++            kf.x.offset_t_l_i[[0, 2][i]],
++            expected_mean[i],
++            &format!("m={m} posterior mean[{i}]"),
++        );
++        for j in 0..2 {
++            assert_close(
++                kf.p[([9, 11][i], [9, 11][j])],
++                expected_p[i][j],
++                &format!("m={m} posterior P[{i},{j}]"),
++            );
++        }
++    }
++    assert!((kf.p - kf.p.transpose()).norm() < 1e-9);
++}
++
++#[test]
++fn five_pose_correspondences_preserve_covariance_symmetry() {
++    let mut kf = EseKf::default();
++    let mut solve = 0.0;
++    kf.update_iterated_dyn_share_modified(R, &mut solve, |_state, share| {
++        share.h = DVector::zeros(5);
++        share.h_x = DMatrix::zeros(5, 12);
++        for row in 0..5 {
++            share.h_x[(row, 0)] = 1.0;
++            share.h_x[(row, 5)] = 1.0;
++        }
++    });
++    assert!(kf.p.iter().all(|x| x.is_finite()));
++    assert!(
++        (kf.p - kf.p.transpose()).norm() < 1e-9,
++        "finite P must remain symmetric, asymmetry={}",
++        (kf.p - kf.p.transpose()).norm()
++    );
++}
++
++macro_rules! sparse_case {
++    ($zero:ident, $nonzero:ident, $m:literal) => {
++        #[test]
++        fn $zero() {
++            zero_residual_posterior($m);
++        }
++        #[test]
++        fn $nonzero() {
++            nonzero_residual_batch_posterior($m);
++        }
++    };
++}
++sparse_case!(zero_residual_1, nonzero_residual_1, 1);
++sparse_case!(zero_residual_5, nonzero_residual_5, 5);
++sparse_case!(zero_residual_11, nonzero_residual_11, 11);
++sparse_case!(zero_residual_12, nonzero_residual_12, 12);
++sparse_case!(zero_residual_22, nonzero_residual_22, 22);
++
++#[test]
++fn real_five_point_plane_keeps_covariance_symmetric() {
++    use fast_lio::laser_mapping::{LaserMapping, LioConfig};
++    use fast_lio::types::{ImuRaw, LidarType, StandardMsg, StdPointMsg, TimeUnit};
++    let mut core = LaserMapping::new(&LioConfig {
++        lidar_type: LidarType::Oust64,
++        timestamp_unit: TimeUnit::Sec,
++        point_filter_num: 1,
++        extrinsic_est_en: false,
++        ..Default::default()
++    });
++    for scan in 0..7 {
++        let begin = 10.0 + scan as f64 * 0.1;
++        for tick in 0..20 {
++            core.add_imu(&ImuRaw {
++                stamp: begin + tick as f64 * 0.005,
++                acc: [0.0, 0.0, 9.81],
++                gyr: [0.0; 3],
++            });
++        }
++        let yz = if scan < 6 {
++            (0..64)
++                .map(|i| ((i % 8) as f32 * 0.25, (i / 8) as f32 * 0.25))
++                .collect::<Vec<_>>()
++        } else {
++            vec![
++                (0.1, 0.1),
++                (0.65, 0.1),
++                (1.2, 0.1),
++                (0.1, 0.65),
++                (0.65, 0.65),
++            ]
++        };
++        let points = yz
++            .into_iter()
++            .enumerate()
++            .map(|(i, (y, z))| StdPointMsg {
++                x: 2.0,
++                y,
++                z,
++                intensity: 42.0,
++                time: i as f32 * 0.001,
++                ring: 0,
++            })
++            .collect();
++        core.add_lidar_standard_with_end(
++            &StandardMsg {
++                stamp: begin,
++                points,
++            },
++            begin + 0.063,
++        )
++        .unwrap();
++        let result = core.run_once();
++        if scan == 6 {
++            let result = result.expect("five point scan must reach correspondence update");
++            assert_eq!(result.effct_feat_num, 5);
++            let asymmetry = (core.kf.p - core.kf.p.transpose()).norm();
++            eprintln!("real five-feature LiDAR: covariance asymmetry={asymmetry}");
++            assert!(core.kf.p.iter().all(|x| x.is_finite()));
++            assert!(
++                asymmetry < 1e-9,
++                "finite P must remain symmetric: {asymmetry}"
++            );
++        }
++    }
++}

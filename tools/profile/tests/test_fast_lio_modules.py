@@ -46,9 +46,6 @@ def test_selected_flows_wire_real_algorithm_and_preserve_safety(name, site, fmt,
     node = nodes["fast_lio"]
     assert node["path"] == "../../build/modules/odometry/fast_lio_dora/fast_lio_dora_node"
     assert "super_lio" not in nodes
-    # A node-only restart would reset local odom before legacy consumers
-    # necessarily detect a clock gap; recovery restarts the whole chain.
-    assert "restart_policy" not in node
     assert set(node["outputs"]) == {"odom", "cloud_body", "cloud_world"}
     assert node["inputs"]["imu"]["queue_size"] == 400
     if flow == "mapping":
@@ -57,6 +54,9 @@ def test_selected_flows_wire_real_algorithm_and_preserve_safety(name, site, fmt,
         assert "hdl" not in nodes and "cmd_gate" not in nodes
         assert nodes["nav_logger"]["inputs"]["lio_odom"] == "fast_lio/odom"
     else:
+        assert node["restart_policy"] == "on-failure"
+        assert node["restart_delay"] == 1.0
+        assert node["max_restart_delay"] == 10.0
         assert nodes["pose_fuser"]["inputs"]["odom"]["source"] == "fast_lio/odom"
         assert nodes["loc_refine"]["inputs"]["cloud_body"]["source"] == "fast_lio/cloud_body"
         assert nodes["loc_trust"]["inputs"]["odom"]["source"] == "fast_lio/odom"
@@ -68,6 +68,7 @@ def test_selected_flows_wire_real_algorithm_and_preserve_safety(name, site, fmt,
     configs = assemble_configs(robot, place, {}, ROOT, **kw)
     cfg = configs["fast_lio.json"]
     assert cfg["point_format"] == fmt and cfg["imu_accel_unit"] == "g"
+    assert cfg["n_scans"] is None
     assert len(cfg["lidar_imu"]) == 12 and len(cfg["imu_in_base"]) == 6
     assert "super_lio.yaml" not in configs and "super_lio_mapping.yaml" not in configs
 
@@ -112,3 +113,11 @@ def test_existing_defaults_keep_their_original_nodes(name, site, fmt):
     nodes = yaml.safe_load(assemble_dataflow(robot, place, ROOT))["nodes"]
     assert "super_lio" in {n["id"] for n in nodes}
     assert "fast_lio" not in {n["id"] for n in nodes}
+
+
+@pytest.mark.parametrize("count", [32, 64, 128])
+def test_explicit_scan_capacity_overrides_automatic_default(count):
+    robot, site = selected("tracer_mini", "garage_20261121")
+    robot["modules"]["fast_lio"] = {"n_scans": count}
+    cfg = assemble_configs(robot, site, {}, ROOT)["fast_lio.json"]
+    assert cfg["n_scans"] == count

@@ -47,8 +47,9 @@ pub(crate) fn decode_cloud(
                 let offset_time = number_u32(&record[16..20]);
                 let tag = u16::from(record[20]);
                 let line = record[21];
-                if usize::from(line) >= config.n_scans || record[22..24] != [0; 2] {
-                    return Err("invalid MID360 line or point padding".into());
+                validate_line_id(usize::from(line), "MID360 line", config.n_scans)?;
+                if record[22..24] != [0; 2] {
+                    return Err("invalid MID360 point padding".into());
                 }
                 if !(0.0..=255.0).contains(&intensity) {
                     return Err("MID360 intensity outside reflectivity range 0–255".into());
@@ -109,8 +110,9 @@ pub(crate) fn decode_cloud(
                 if !time.is_finite() || f64::from(time).abs() > limit {
                     return Err("invalid XYZITRR relative timestamp".into());
                 }
-                if usize::from(ring) >= config.n_scans || record[22..24] != [0; 2] {
-                    return Err("invalid XYZITRR ring or point padding".into());
+                validate_line_id(usize::from(ring), "XYZITRR ring", config.n_scans)?;
+                if record[22..24] != [0; 2] {
+                    return Err("invalid XYZITRR point padding".into());
                 }
                 points.push(StdPointMsg {
                     x,
@@ -160,6 +162,21 @@ pub(crate) fn decode_cloud(
         raw_begin,
         end,
     })
+}
+
+fn validate_line_id(id: usize, label: &str, configured: Option<usize>) -> Result<(), String> {
+    if let Some(capacity) = configured {
+        if id >= capacity {
+            return Err(format!(
+                "{label} {id} exceeds configured n_scans={capacity}; set modules.fast_lio.n_scans for your LiDAR or null for automatic capacity"
+            ));
+        }
+    } else if id >= 256 {
+        return Err(format!(
+            "{label} {id} exceeds supported automatic line/ring ID range 0–255"
+        ));
+    }
+    Ok(())
 }
 
 fn deskew_begin(raw_begin: f64, end: f64, previous_end: Option<f64>) -> f64 {

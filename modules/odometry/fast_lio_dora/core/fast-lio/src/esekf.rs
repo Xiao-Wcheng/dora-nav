@@ -250,8 +250,10 @@ impl EseKf {
                 }
                 let kres = k_ * h_x_cur;
                 k_x.fill(0.0);
+                // K*H is STATE_N x STATE_N, regardless of the number of
+                // correspondences. Sparse scans may constrain any state column.
                 for i in 0..STATE_N {
-                    for j in 0..dof_measurement {
+                    for j in 0..STATE_N {
                         k_x[(i, j)] = kres[(i, j)];
                     }
                 }

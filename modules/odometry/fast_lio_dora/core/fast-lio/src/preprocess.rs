@@ -123,15 +123,14 @@ impl Preprocess {
         self.pl_corn.clear();
         self.pl_full.clear();
         let plsize = msg.points.len();
-        self.pl_corn.reserve(plsize);
         self.pl_surf.reserve(plsize);
-        self.pl_full.resize(plsize, PointType::default());
         for i in 0..self.n_scans {
             self.pl_buff[i].clear();
-            self.pl_buff[i].reserve(plsize);
         }
 
         if self.feature_enabled {
+            self.pl_corn.reserve(plsize);
+            self.pl_full.resize(plsize, PointType::default());
             for i in 1..plsize {
                 let p = &msg.points[i];
                 let line_ok = (p.line as usize) < self.n_scans;
@@ -174,31 +173,34 @@ impl Preprocess {
             }
         } else {
             let mut valid_num = 0u32;
+            let mut previous = PointType::default();
             for i in 1..plsize {
                 let p = &msg.points[i];
+                // The original full-scan buffer left skipped entries at zero.
+                // Retain that immediate predecessor for duplicate detection.
+                let mut added = PointType::default();
                 let line_ok = (p.line as usize) < self.n_scans;
                 let tag = (p.tag & 0x30) == 0x10 || (p.tag & 0x30) == 0x00;
                 if line_ok && tag {
                     valid_num += 1;
                     if valid_num.is_multiple_of(self.point_filter_num as u32) {
-                        self.pl_full[i].x = p.x;
-                        self.pl_full[i].y = p.y;
-                        self.pl_full[i].z = p.z;
-                        self.pl_full[i].intensity = p.reflectivity as f32;
-                        self.pl_full[i].curvature = p.offset_time as f32 / 1_000_000.0;
-                        let is_new = (self.pl_full[i].x - self.pl_full[i - 1].x).abs() > 1e-7
-                            || (self.pl_full[i].y - self.pl_full[i - 1].y).abs() > 1e-7
-                            || (self.pl_full[i].z - self.pl_full[i - 1].z).abs() > 1e-7;
+                        added.x = p.x;
+                        added.y = p.y;
+                        added.z = p.z;
+                        added.intensity = p.reflectivity as f32;
+                        added.curvature = p.offset_time as f32 / 1_000_000.0;
+                        let is_new = (added.x - previous.x).abs() > 1e-7
+                            || (added.y - previous.y).abs() > 1e-7
+                            || (added.z - previous.z).abs() > 1e-7;
                         if is_new {
-                            let r2 = self.pl_full[i].x * self.pl_full[i].x
-                                + self.pl_full[i].y * self.pl_full[i].y
-                                + self.pl_full[i].z * self.pl_full[i].z;
+                            let r2 = added.x * added.x + added.y * added.y + added.z * added.z;
                             if (r2 as f64) > (self.blind * self.blind) {
-                                self.pl_surf.push(self.pl_full[i]);
+                                self.pl_surf.push(added);
                             }
                         }
                     }
                 }
+                previous = added;
             }
         }
     }
@@ -652,7 +654,7 @@ impl Preprocess {
     ) -> i32 {
         let mut group_dis = self.dis_a * types[i_cur].range + self.dis_b;
         group_dis = group_dis * group_dis;
-        let mut two_dis = 0.0f64;
+        let mut two_dis: f64;
         let mut disarr: Vec<f64> = Vec::with_capacity(20);
 
         *i_nex = i_cur;
@@ -667,7 +669,11 @@ impl Preprocess {
 
         loop {
             if i_cur >= pl.len() || *i_nex >= pl.len() {
-                break;
+                // Exhaustion is not a valid endpoint. Reject this incomplete
+                // group before geometry or the caller's inclusive marking
+                // can index one past the scan line.
+                *curr_direct = [0.0, 0.0, 0.0];
+                return 0;
             }
             if types[*i_nex].range < self.blind {
                 *curr_direct = [0.0, 0.0, 0.0];
@@ -787,5 +793,157 @@ impl Preprocess {
 impl Default for Preprocess {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use crate::types::AviaPointMsg;
+
+    fn scan(count: usize, n_scans: usize) -> AviaMsg {
+        AviaMsg {
+            stamp: 1.0,
+            points: (0..count)
+                .map(|i| AviaPointMsg {
+                    x: if i + n_scans >= count {
+                        1_000_000.0
+                    } else {
+                        5.0 + (i / n_scans) as f32 * 0.01
+                    },
+                    y: (i % n_scans) as f32 * 0.1,
+                    z: 0.5,
+                    reflectivity: (i % 255) as u8,
+                    tag: 0x10,
+                    line: (i % n_scans) as u8,
+                    offset_time: (i * 500) as u32,
+                })
+                .collect(),
+        }
+    }
+
+    // A scan without features must not allocate point arrays for extraction.
+    #[test]
+    fn avia_without_features_allocates_only_surface_points() {
+        for n_scans in [16, 128] {
+            for count in [20_000, 200_000] {
+                let mut pre = Preprocess::new();
+                pre.set_n_scans(n_scans);
+                let out = pre.process_avia(&scan(count, n_scans));
+                assert_eq!(out.len(), count - 1);
+                let unused = pre.pl_full.capacity()
+                    + pre.pl_corn.capacity()
+                    + pre.pl_buff.iter().map(Vec::capacity).sum::<usize>();
+                assert_eq!(
+                    unused, 0,
+                    "unused scratch points for {n_scans} lines / {count} points"
+                );
+            }
+        }
+    }
+
+    // Each line must grow with its points, rather than reserving a whole scan.
+    #[test]
+    fn avia_feature_line_capacity_scales_with_total_points() {
+        for n_scans in [16, 128] {
+            for count in [20_000, 200_000] {
+                let mut pre = Preprocess::new();
+                pre.set_n_scans(n_scans);
+                pre.feature_enabled = true;
+                let out = pre.process_avia(&scan(count, n_scans));
+                assert!(!out.is_empty());
+                let line_capacity: usize = pre.pl_buff.iter().map(Vec::capacity).sum();
+                assert!(
+                    line_capacity <= 2 * count + 4 * n_scans,
+                    "{line_capacity} line points reserved for {n_scans} lines / {count} input points"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn avia_filter_preserves_sparse_predecessor_and_valid_counter() {
+        let mut msg = scan(13, 16);
+        for (i, p) in msg.points.iter_mut().enumerate() {
+            p.x = [
+                99.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0, 2.0, 0.0, 0.001, 2.0, 2.0,
+            ][i];
+            p.y = 0.0;
+            p.z = 0.0;
+        }
+        msg.points[5].tag = 0x20;
+        msg.points[8].line = 128;
+        for (filter, expected) in [(1, vec![1, 7, 11]), (2, vec![2, 4, 7, 12])] {
+            let mut pre = Preprocess::new();
+            pre.set_n_scans(16);
+            pre.blind = 0.1;
+            pre.point_filter_num = filter;
+            let out = pre.process_avia(&msg);
+            let reflectivities: Vec<_> = out.iter().map(|p| p.intensity as u8).collect();
+            assert_eq!(reflectivities, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod plane_boundary_tests {
+    use super::*;
+    fn line(step: f32, count: usize) -> (Vec<PointType>, Vec<OrgType>) {
+        let points: Vec<_> = (0..count)
+            .map(|i| PointType::new(5.0 + i as f32 * step, 0.0, 0.0))
+            .collect();
+        let types = (0..count)
+            .map(|i| OrgType {
+                range: points[i].x as f64,
+                dista: if i + 1 < count {
+                    let d = points[i + 1].x - points[i].x;
+                    (d * d) as f64
+                } else {
+                    0.0
+                },
+                ..OrgType::default()
+            })
+            .collect();
+        (points, types)
+    }
+    #[test]
+    fn incomplete_plane_tail_is_rejected_without_dereferencing_one_past_end() {
+        let p = Preprocess::new();
+        let (points, types) = line(0.001, 12);
+        let mut next = 0;
+        let mut direction = [1.0, 2.0, 3.0];
+        assert_eq!(
+            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
+            0
+        );
+        assert_eq!(next, points.len());
+        assert_eq!(direction, [0.0; 3]);
+    }
+    #[test]
+    fn a_valid_endpoint_at_the_last_point_remains_a_plane() {
+        let p = Preprocess::new();
+        let (points, types) = line(0.0625, 9);
+        let mut next = 0;
+        let mut direction = [0.0; 3];
+        assert_eq!(
+            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
+            1
+        );
+        assert_eq!(next, points.len() - 1);
+        assert_eq!(direction, [1.0, 0.0, 0.0]);
+    }
+    #[test]
+    fn blind_point_still_rejects_and_clears_direction() {
+        let p = Preprocess::new();
+        let (points, mut types) = line(0.01, 16);
+        types[3].range = 0.0;
+        let mut next = 0;
+        let mut direction = [1.0; 3];
+        assert_eq!(
+            p.plane_judge(&points, &types, 0, &mut next, &mut direction),
+            2
+        );
+        assert_eq!(next, 3);
+        assert_eq!(direction, [0.0; 3]);
     }
 }

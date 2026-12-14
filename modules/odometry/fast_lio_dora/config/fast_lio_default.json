@@ -23,7 +23,7 @@
     0.0,
     0.0
   ],
-  "n_scans": 16,
+  "n_scans": null,
   "scan_rate": 10,
   "point_filter_num": 2,
   "blind": 0.15,
@@ -42,5 +42,8 @@
   "max_buffered_imu": 4000,
   "max_buffered_scans": 16,
   "max_sensor_gap_s": 2.0,
-  "map_voxel_size": 0.1
+  "map_voxel_size": 0.1,
+  "max_map_voxels": 1000000,
+  "map_checkpoint_frames": 100,
+  "max_consecutive_unmatched_scans": 10
 }

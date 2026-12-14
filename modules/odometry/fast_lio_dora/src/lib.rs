@@ -3,6 +3,7 @@
 mod config;
 mod engine;
 mod map;
+mod startup;
 mod wire;
 
 pub use config::{Config, Mode};
